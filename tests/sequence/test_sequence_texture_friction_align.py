@@ -79,3 +79,27 @@ def test_sequential_wear_metrics_align_before_sift() -> None:
     )
     assert "alignment" in out
     assert out["alignment"].get("method", "").startswith("opencv_sift_height")
+
+
+def _corr(a: np.ndarray, b: np.ndarray) -> float:
+    m = np.isfinite(a) & np.isfinite(b)
+    a, b = a[m] - a[m].mean(), b[m] - b[m].mean()
+    return float((a * b).sum() / np.sqrt((a * a).sum() * (b * b).sum()))
+
+
+@pytest.mark.skipif(not _has_cv2, reason="OpenCV not available")
+@pytest.mark.parametrize("quarter_turns", [1, 2, 3])
+def test_align_finds_a_sample_put_back_turned(quarter_turns: int) -> None:
+    """A capture of the same sample turned 90/180/270 deg (as GelSight wear scans come back) is turned back."""
+    from scipy.ndimage import gaussian_filter
+
+    rng = np.random.default_rng(3)
+    z = gaussian_filter(rng.standard_normal((240, 240)), 3).astype(np.float32)
+    turned = np.rot90(z, quarter_turns).copy()
+    for method in ("align_height_maps_sift", "align_height_maps_from_normals"):
+        seq = TMDSequence("turned")
+        seq.add_frame(z.copy(), timestamp="0")
+        seq.add_frame(turned, timestamp="1")
+        getattr(seq, method)(reference_index=0, two_pass=True, crop=True)
+        a, b = (np.asarray(f, dtype=np.float64) for f in seq.frames)
+        assert _corr(a, b) > 0.95, f"{method}: frame not turned back ({_corr(a, b):.3f})"

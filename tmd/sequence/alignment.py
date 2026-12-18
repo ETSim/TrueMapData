@@ -157,7 +157,7 @@ class NormalMapSequenceAlignmentConfig:
     min_score: float = 0.1
     erosion_iters: int = 1
     safety_margin: int = 8
-    border_color_bgr: Tuple[int, int, int] = (128, 128, 255)
+    border_color_bgr: Tuple[int, int, int] = (255, 128, 128)  # flat normal: B, G, R = z, y, x
 
 
 @dataclass
@@ -223,7 +223,7 @@ def warp_normal_map_bgr(
     normal_img: np.ndarray,
     warp_matrix: np.ndarray,
     size: Tuple[int, int],
-    border_value: Tuple[int, int, int] = (128, 128, 255),
+    border_value: Tuple[int, int, int] = (255, 128, 128),
 ) -> np.ndarray:
     """Affine warp with tangent-space rotation from the upper ``2×2`` of ``warp_matrix``."""
     _require_cv2()
@@ -356,9 +356,9 @@ _MIN_OVERLAP = 0.3  # a candidate must keep this share of the reference in view
 _REFINE_GAIN = 0.02  # a refinement replaces its candidate only when it scores this much better
 
 
-def _invariant_image(img: np.ndarray) -> np.ndarray:
+def _invariant_image(img: np.ndarray, valid: np.ndarray | None = None) -> np.ndarray:
     """Float32 image that does not change when the sample rotates: tilt magnitude of a BGR normal map, or the
-    high-passed height of a 2D map; standardised (zero mean, unit spread)."""
+    high-passed height of a 2D map; standardised (zero mean, unit spread) over `valid` and zero outside it."""
     if img.ndim == 3 and img.shape[2] >= 3:
         n = img[..., :3].astype(np.float32) / 127.5 - 1.0  # B, G, R = z, y, x
         t = np.hypot(n[..., 2], n[..., 1]) / np.maximum(n[..., 0], 0.05)
@@ -366,9 +366,12 @@ def _invariant_image(img: np.ndarray) -> np.ndarray:
     else:
         h = np.asarray(img, dtype=np.float32).squeeze()
         f = h - cv2.GaussianBlur(h, (0, 0), max(h.shape) / 50.0)
-    f = f - float(np.median(f))
-    spread = float(np.percentile(np.abs(f), 90)) or 1.0
-    return np.clip(f / spread, -4.0, 4.0).astype(np.float32)
+    v = np.ones(f.shape, bool) if valid is None else np.asarray(valid) > 0.5
+    f = f - float(np.median(f[v]))
+    spread = float(np.percentile(np.abs(f[v]), 90)) or 1.0
+    f = np.clip(f / spread, -4.0, 4.0)
+    f[~v] = 0.0
+    return f.astype(np.float32)
 
 
 def _to_u8(f: np.ndarray) -> np.ndarray:
@@ -382,6 +385,14 @@ def _shrink(f: np.ndarray, edge: int) -> tuple[np.ndarray, float]:
     return cv2.resize(f, (round(f.shape[1] / s), round(f.shape[0] / s)), interpolation=cv2.INTER_AREA), s
 
 
+def _mask_like(v: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """A 0/1 data mask resized to `shape`; a pixel counts only when all of it was data."""
+    v = np.asarray(v, dtype=np.float32)
+    if v.shape != tuple(shape):
+        v = cv2.resize(v, (shape[1], shape[0]), interpolation=cv2.INTER_AREA)
+    return (v > 0.999).astype(np.float32)
+
+
 def _scaled(M: np.ndarray, s: float) -> np.ndarray:
     """The same transform on images shrunk by s."""
     out = np.asarray(M, dtype=np.float64).copy()
@@ -389,14 +400,19 @@ def _scaled(M: np.ndarray, s: float) -> np.ndarray:
     return out
 
 
-def _score(ref_f: np.ndarray, mov_f: np.ndarray, M: np.ndarray) -> float:
-    """Normalised correlation of the warped moving image with the reference on their overlap (-1 if too small)."""
+def _score(ref_f: np.ndarray, mov_f: np.ndarray, M: np.ndarray, ref_v: np.ndarray | None = None,
+          mov_v: np.ndarray | None = None) -> float:
+    """Normalised correlation of the warped moving image with the reference where both hold scan data (`ref_v`,
+    `mov_v`: 1 = data, 0 = border left by an earlier warp); -1 if that overlap is too small."""
     r, s = _shrink(ref_f, _SCORE_EDGE)
     m, _ = _shrink(mov_f, _SCORE_EDGE)
     Ms = _scaled(M, s)
     size = (r.shape[1], r.shape[0])
     w = cv2.warpAffine(m, Ms, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-    valid = cv2.warpAffine(np.ones_like(m), Ms, size, flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT) > 0.5
+    mv = np.ones_like(m) if mov_v is None else _mask_like(mov_v, m.shape)
+    valid = cv2.warpAffine(mv, Ms, size, flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT) > 0.5
+    if ref_v is not None:
+        valid &= _mask_like(ref_v, r.shape) > 0.5
     valid = cv2.erode(valid.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
     if valid.mean() < _MIN_OVERLAP:
         return -1.0
@@ -413,12 +429,15 @@ def _rotation_about(centre: tuple[float, float], angle_deg: float, dy: float, dx
     return M
 
 
-def _coarse_pose(ref_f: np.ndarray, mov_f: np.ndarray) -> np.ndarray:
+def _coarse_pose(ref_f: np.ndarray, mov_f: np.ndarray, ref_v: np.ndarray | None = None,
+                mov_v: np.ndarray | None = None) -> np.ndarray:
     """Best rotation (2 deg steps, then 0.25 deg) and translation (phase correlation) of mov onto ref."""
     r, s = _shrink(ref_f, _SEARCH_EDGE)
     m, _ = _shrink(mov_f, _SEARCH_EDGE)
     h, w = r.shape
     m = cv2.resize(m, (w, h), interpolation=cv2.INTER_AREA) if m.shape != r.shape else m
+    rv = None if ref_v is None else _mask_like(ref_v, r.shape)
+    mv = None if mov_v is None else _mask_like(mov_v, m.shape)
     win = cv2.createHanningWindow((w, h), cv2.CV_32F)
     centre = ((w - 1) / 2.0, (h - 1) / 2.0)
 
@@ -427,7 +446,7 @@ def _coarse_pose(ref_f: np.ndarray, mov_f: np.ndarray) -> np.ndarray:
         rot = cv2.warpAffine(m, R, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
         (dx, dy), _ = cv2.phaseCorrelate(r.astype(np.float64) * win, rot.astype(np.float64) * win)
         M = _rotation_about(centre, angle, -dy, -dx)
-        return _score(r, m, M), M
+        return _score(r, m, M, rv, mv), M
 
     best = max((pose(a) for a in np.arange(0.0, 360.0, 3.0)), key=lambda t: t[0])
     angle0 = np.degrees(np.arctan2(-best[1][0, 1], best[1][0, 0]))
@@ -435,11 +454,14 @@ def _coarse_pose(ref_f: np.ndarray, mov_f: np.ndarray) -> np.ndarray:
     return _scaled(best[1], 1.0 / s)
 
 
-def _prepare(img: np.ndarray, sift) -> dict:
-    """What registration needs from one frame, computed once: its rotation-invariant image and SIFT features."""
-    f = _invariant_image(img)
-    kp, des = sift.detectAndCompute(_to_u8(f), None)
-    return {"f": f, "kp": kp, "des": des}
+def _prepare(img: np.ndarray, sift, valid: np.ndarray | None = None) -> dict:
+    """What registration needs from one frame, computed once: its rotation-invariant image, SIFT features and its data
+    mask (`valid`: 1 where the frame holds scan data, 0 on a border left by an earlier warp; None = all data)."""
+    v = np.ones(np.asarray(img).shape[:2], np.float32) if valid is None else (np.asarray(valid) > 0.5).astype(np.float32)
+    f = _invariant_image(img, v)
+    keep = cv2.erode(v.astype(np.uint8), np.ones((15, 15), np.uint8))
+    kp, des = sift.detectAndCompute(_to_u8(f), keep * 255)
+    return {"f": f, "kp": kp, "des": des, "v": v}
 
 
 def _sift_candidate(ref: dict, mov: dict, matcher, lowe: float, thresh: float, iters: int):
@@ -459,29 +481,33 @@ def _sift_candidate(ref: dict, mov: dict, matcher, lowe: float, thresh: float, i
     return M
 
 
-def _ecc_refine(ref_f: np.ndarray, mov_f: np.ndarray, M: np.ndarray, iterations: int = 200, eps: float = 1e-6):
+def _ecc_refine(ref_f: np.ndarray, mov_f: np.ndarray, M: np.ndarray, iterations: int = 200, eps: float = 1e-6,
+               ref_v: np.ndarray | None = None, mov_v: np.ndarray | None = None):
     """Euclidean ECC started from M (mov -> ref); returns the refined mov -> ref transform, or None."""
     r, s = _shrink(ref_f, 1024)
     m, _ = _shrink(mov_f, 1024)
     warp = cv2.invertAffineTransform(_scaled(M, s)).astype(np.float32)  # ECC wants ref -> mov
     try:
         _, warp = cv2.findTransformECC(r, m, warp, cv2.MOTION_EUCLIDEAN,
-                                      (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, iterations, eps), None, 5)
+                                      (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, iterations, eps),
+                                      None if ref_v is None else (_mask_like(ref_v, r.shape) * 255).astype(np.uint8), 5)
     except cv2.error:
         return None
     return _scaled(cv2.invertAffineTransform(warp), 1.0 / s)
 
 
 def _fine_pose(ref_f: np.ndarray, mov_f: np.ndarray, M: np.ndarray, span: float = 1.0, step: float = 0.2,
-              edge: int = 768) -> np.ndarray:
+              edge: int = 768, ref_v: np.ndarray | None = None, mov_v: np.ndarray | None = None) -> np.ndarray:
     """Refine M by a small turn about the reference centre (+-span deg) and a sub-pixel phase-correlation shift.
     Used where ECC cannot start (it returns NaN from a pose half a turn round)."""
     r, s = _shrink(ref_f, edge)
     m, _ = _shrink(mov_f, edge)
     h, w = r.shape
     win = cv2.createHanningWindow((w, h), cv2.CV_32F)
+    rv = None if ref_v is None else _mask_like(ref_v, r.shape)
+    mv = None if mov_v is None else _mask_like(mov_v, m.shape)
     base = np.vstack([_scaled(M, s), [0, 0, 1]])
-    best = (_score(r, m, base[:2]), base[:2])
+    best = (_score(r, m, base[:2], rv, mv), base[:2])
     for d in np.arange(-span, span + 1e-9, step):
         Mi = (np.vstack([cv2.getRotationMatrix2D(((w - 1) / 2.0, (h - 1) / 2.0), d, 1.0), [0, 0, 1]]) @ base)[:2]
         warped = cv2.warpAffine(m, Mi, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
@@ -489,7 +515,7 @@ def _fine_pose(ref_f: np.ndarray, mov_f: np.ndarray, M: np.ndarray, span: float 
         Mi = Mi.copy()
         Mi[0, 2] -= dx
         Mi[1, 2] -= dy
-        sc = _score(r, m, Mi)
+        sc = _score(r, m, Mi, rv, mv)
         if sc > best[0]:
             best = (sc, Mi)
     return _scaled(best[1], 1.0 / s)
@@ -505,14 +531,15 @@ def _register_pair(ref: dict, mov: dict, matcher, lowe: float = 0.7, thresh: flo
     if M is not None:
         cands["sift"] = M
     if search:
-        cands["rotation search"] = _coarse_pose(ref["f"], mov["f"])
-    sc, M, name = max(((_score(ref["f"], mov["f"], M), M, n) for n, M in cands.items()), key=lambda t: t[0])
+        cands["rotation search"] = _coarse_pose(ref["f"], mov["f"], ref.get("v"), mov.get("v"))
+    rv, mv = ref.get("v"), mov.get("v")
+    sc, M, name = max(((_score(ref["f"], mov["f"], M, rv, mv), M, n) for n, M in cands.items()), key=lambda t: t[0])
     for label, refine in ((" + fine", _fine_pose), (" + ECC", _ecc_refine)):
         if sc <= 0.1:
             break
-        R = refine(ref["f"], mov["f"], M)
+        R = refine(ref["f"], mov["f"], M, ref_v=rv, mov_v=mv)
         if R is not None:
-            sr = _score(ref["f"], mov["f"], R)
+            sr = _score(ref["f"], mov["f"], R, rv, mv)
             if sr > sc + _REFINE_GAIN:
                 M, sc, name = R, sr, name + label
     return np.asarray(M, dtype=np.float32), sc, name
@@ -524,14 +551,16 @@ def _align_sequence_sift_once(
     *,
     search: bool,
     mode: Literal["normal_bgr", "height_2d"],
+    valid: Optional[List[np.ndarray]] = None,
 ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
     """One pass: cumulative ``2x3`` transforms to frame 0, each frame through the best-scoring of its three previous
-    frames; ``search`` adds the coarse rotation search (first pass). Warps normals or height."""
+    frames; ``search`` adds the coarse rotation search (first pass). ``valid`` holds each frame's data mask when the
+    frames were already warped (second pass), so the filled border never counts as texture. Warps normals or height."""
     _require_cv2()
     assert cv2 is not None
     sift = cv2.SIFT_create(nfeatures=config.sift_features)
     matcher = cv2.FlannBasedMatcher()
-    frames = [_prepare(np.asarray(im), sift) for im in images]
+    frames = [_prepare(np.asarray(im), sift, None if valid is None else valid[k]) for k, im in enumerate(images)]
     h, w = images[0].shape[:2]
     aligned: List[np.ndarray] = [np.asarray(images[0]).copy()]
     cumulative_transforms: List[np.ndarray] = [np.eye(2, 3, dtype=np.float32)]
@@ -586,8 +615,10 @@ def align_normal_map_sequence_two_pass_core(
     aligned1, transforms1 = _align_sequence_sift_once(
         images, config, search=True, mode="normal_bgr"
     )
+    h, w = np.asarray(images[0]).shape[:2]
+    masks = [warp_valid_mask((h, w), t, (w, h)) for t in transforms1]
     aligned2, transforms2 = _align_sequence_sift_once(
-        aligned1, config, search=False, mode="normal_bgr"
+        aligned1, config, search=False, mode="normal_bgr", valid=masks
     )
     return aligned2, _compose_two_pass_transforms(transforms1, transforms2)
 
@@ -600,8 +631,10 @@ def align_height_map_sequence_sift_two_pass_core(
     aligned1, transforms1 = _align_sequence_sift_once(
         images, config, search=True, mode="height_2d"
     )
+    h, w = np.asarray(images[0]).shape[:2]
+    masks = [warp_valid_mask((h, w), t, (w, h)) for t in transforms1]
     aligned2, transforms2 = _align_sequence_sift_once(
-        aligned1, config, search=False, mode="height_2d"
+        aligned1, config, search=False, mode="height_2d", valid=masks
     )
     return aligned2, _compose_two_pass_transforms(transforms1, transforms2)
 

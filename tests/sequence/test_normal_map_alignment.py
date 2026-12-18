@@ -17,9 +17,9 @@ from tmd.sequence.alignment import (
 
 
 def _flat_normal_bgr(h: int, w: int) -> np.ndarray:
-    """BGR flat normal (128, 128, 255) with light noise for SIFT."""
+    """BGR flat normal (255, 128, 128: B, G, R = z, y, x) with light noise for SIFT."""
     bgr = np.zeros((h, w, 3), dtype=np.uint8)
-    bgr[:, :] = (128, 128, 255)
+    bgr[:, :] = (255, 128, 128)
     rng = np.random.default_rng(0)
     bgr = bgr.astype(np.int16)
     bgr[..., 0] += rng.integers(-4, 5, size=(h, w), dtype=np.int16)

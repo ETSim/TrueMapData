@@ -103,3 +103,34 @@ def test_align_finds_a_sample_put_back_turned(quarter_turns: int) -> None:
         getattr(seq, method)(reference_index=0, two_pass=True, crop=True)
         a, b = (np.asarray(f, dtype=np.float64) for f in seq.frames)
         assert _corr(a, b) > 0.95, f"{method}: frame not turned back ({_corr(a, b):.3f})"
+
+
+@pytest.mark.skipif(not _has_cv2, reason="OpenCV not available")
+def test_second_pass_keeps_frames_with_wide_borders() -> None:
+    """Scans of a wearing sample shifted by up to 15 % and turned up to 1.4 deg: the second pass works on frames the
+    first pass warped, whose filled borders must not count as texture (they pulled three of five frames off before)."""
+    import cv2
+    from scipy.ndimage import gaussian_filter
+
+    rng = np.random.default_rng(5)
+    field = gaussian_filter(rng.standard_normal((700, 900)), 2.5).astype(np.float32)
+    h, w = 380, 560
+    poses = [(0, 0, 0.0), (40, -25, 1.0), (-60, 30, -0.7), (70, 45, 1.4), (-35, -55, -1.2), (85, -40, 0.6)]
+    frames = []
+    for k, (dx, dy, angle) in enumerate(poses):
+        centre = (450 + dx, 350 + dy)
+        R = cv2.getRotationMatrix2D(centre, angle, 1.0)
+        R[:, 2] += np.array([w / 2 - centre[0], h / 2 - centre[1]])
+        f = cv2.warpAffine(field, R, (w, h), flags=cv2.INTER_LINEAR)
+        f = np.minimum(f, np.percentile(f, 100 - 3 * k))  # wear: the highest peaks are cut a little more each scan
+        frames.append((f + 0.15 * f.std() * gaussian_filter(rng.standard_normal(f.shape), 1)).astype(np.float32))
+    for method in ("align_height_maps_sift", "align_height_maps_from_normals"):
+        seq = TMDSequence("worn")
+        for k, f in enumerate(frames):
+            seq.add_frame(f.copy(), timestamp=str(k))
+        getattr(seq, method)(reference_index=0, two_pass=True, crop=False)
+        aligned = [np.asarray(f, dtype=np.float64) for f in seq.frames]
+        for k in range(1, len(aligned)):
+            data = (aligned[0] != 0) & (aligned[k] != 0)
+            r = _corr(np.where(data, aligned[0], np.nan), np.where(data, aligned[k], np.nan))
+            assert r > 0.9, f"{method}: frame {k} lost in the second pass (r = {r:.3f})"
